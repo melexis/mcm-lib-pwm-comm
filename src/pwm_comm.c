@@ -36,6 +36,7 @@
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
 
 #include "pwm_comm.h"
 
@@ -48,15 +49,16 @@ static mcpwm_cap_channel_handle_t cap_chan_pos = NULL;
 static mcpwm_cap_channel_handle_t cap_chan_neg = NULL;
 static uint32_t cap_timer_res_hz = 0;
 
+static portMUX_TYPE fg_spinlock = portMUX_INITIALIZER_UNLOCKED;
 static volatile uint32_t prev_pos_edge_ticks = 0;
 static volatile uint32_t prev_period_ticks = 0;
 static volatile uint32_t last_pos_edge_ticks = 0;
 static volatile uint32_t high_ticks_pending = 0;
 static volatile bool has_pos_edge = false;
 static volatile bool has_neg_edge = false;
-static volatile uint32_t last_period_ticks = 0;
-static volatile uint32_t last_high_ticks = 0;
-static volatile int64_t last_pulse_time_us = 0;
+static uint32_t last_period_ticks = 0;
+static uint32_t last_high_ticks = 0;
+static int64_t last_pulse_time_us = 0;
 
 static bool module_enabled = false;
 
@@ -71,9 +73,12 @@ static bool IRAM_ATTR fg_capture_cb(mcpwm_cap_channel_handle_t cap_channel,
             uint32_t period_ticks = edata->cap_value - last_pos_edge_ticks;
             if (period_ticks > 0) {
                 if (has_neg_edge && (high_ticks_pending <= period_ticks)) {
+                    int64_t now = esp_timer_get_time();
+                    portENTER_CRITICAL_ISR(&fg_spinlock);
                     last_period_ticks = period_ticks;
                     last_high_ticks = high_ticks_pending;
-                    last_pulse_time_us = esp_timer_get_time();
+                    last_pulse_time_us = now;
+                    portEXIT_CRITICAL_ISR(&fg_spinlock);
                 }
                 prev_pos_edge_ticks = last_pos_edge_ticks;
                 prev_period_ticks = period_ticks;
@@ -86,18 +91,20 @@ static bool IRAM_ATTR fg_capture_cb(mcpwm_cap_channel_handle_t cap_channel,
         if (has_pos_edge) {
             int32_t diff = (int32_t)(edata->cap_value - last_pos_edge_ticks);
             if (diff >= 0) {
-                uint32_t high_ticks = (uint32_t)diff;
-                if (!has_neg_edge && ((last_period_ticks == 0) || (high_ticks < last_period_ticks))) {
-                    high_ticks_pending = high_ticks;
+                if (!has_neg_edge) {
+                    high_ticks_pending = (uint32_t)diff;
                     has_neg_edge = true;
                 }
             } else if (prev_period_ticks > 0) {
                 /* NEG edge latched in hardware just before POS edge, but POS ISR ran first */
                 uint32_t prev_high = edata->cap_value - prev_pos_edge_ticks;
                 if (prev_high <= prev_period_ticks) {
+                    int64_t now = esp_timer_get_time();
+                    portENTER_CRITICAL_ISR(&fg_spinlock);
                     last_period_ticks = prev_period_ticks;
                     last_high_ticks = prev_high;
-                    last_pulse_time_us = esp_timer_get_time();
+                    last_pulse_time_us = now;
+                    portEXIT_CRITICAL_ISR(&fg_spinlock);
                 }
             }
         }
@@ -125,6 +132,7 @@ esp_err_t pwmcomm_init(uint32_t frequency) {
         ESP_ERROR_CHECK(mcpwm_capture_timer_get_resolution(cap_timer, &cap_timer_res_hz));
     }
 
+    portENTER_CRITICAL(&fg_spinlock);
     prev_pos_edge_ticks = 0;
     prev_period_ticks = 0;
     has_pos_edge = false;
@@ -132,6 +140,7 @@ esp_err_t pwmcomm_init(uint32_t frequency) {
     last_period_ticks = 0;
     last_high_ticks = 0;
     last_pulse_time_us = 0;
+    portEXIT_CRITICAL(&fg_spinlock);
     module_enabled = false;
 
     ESP_LOGI(TAG, "Fan driver initialized: PWM on GPIO %d, FG on GPIO %d",
@@ -205,6 +214,7 @@ esp_err_t pwmcomm_enable(void) {
         err = mcpwm_capture_timer_start(cap_timer);
     }
 
+    portENTER_CRITICAL(&fg_spinlock);
     prev_pos_edge_ticks = 0;
     prev_period_ticks = 0;
     has_pos_edge = false;
@@ -212,6 +222,7 @@ esp_err_t pwmcomm_enable(void) {
     last_period_ticks = 0;
     last_high_ticks = 0;
     last_pulse_time_us = 0;
+    portEXIT_CRITICAL(&fg_spinlock);
     module_enabled = true;
 
     ESP_LOGI(TAG, "enabled");
@@ -301,14 +312,18 @@ int32_t pwmcomm_getFgPeriod(void) {
         return -1;
     }
 
+    portENTER_CRITICAL(&fg_spinlock);
     uint32_t period_ticks = last_period_ticks;
+    int64_t pulse_time_us = last_pulse_time_us;
+    portEXIT_CRITICAL(&fg_spinlock);
+
     if ((period_ticks == 0) || (cap_timer_res_hz == 0)) {
         return -1;
     }
 
     int64_t period_us = (((int64_t)period_ticks * 1000000LL) + (cap_timer_res_hz / 2)) / cap_timer_res_hz;
     int64_t now = esp_timer_get_time();
-    if ((now - last_pulse_time_us) > (period_us * 5)) {
+    if ((now - pulse_time_us) > (period_us * 5)) {
         /* no pulses for too long, probably stopped */
         return -1;
     }
@@ -323,15 +338,19 @@ int32_t pwmcomm_getFgDuty(void) {
         return -1;
     }
 
+    portENTER_CRITICAL(&fg_spinlock);
     uint32_t period_ticks = last_period_ticks;
     uint32_t high_ticks = last_high_ticks;
+    int64_t pulse_time_us = last_pulse_time_us;
+    portEXIT_CRITICAL(&fg_spinlock);
+
     if ((period_ticks == 0) || (cap_timer_res_hz == 0) || (high_ticks > period_ticks)) {
         return -1;
     }
 
     int64_t period_us = (((int64_t)period_ticks * 1000000LL) + (cap_timer_res_hz / 2)) / cap_timer_res_hz;
     int64_t now = esp_timer_get_time();
-    if ((now - last_pulse_time_us) > (period_us * 5)) {
+    if ((now - pulse_time_us) > (period_us * 5)) {
         /* no pulses for too long after at least 1 pulse was measured, return static pin level as 0% or 100% */
         return (gpio_get_level(CONFIG_PWM_COMM_RX) != 0) ? (1 << resolution) : 0;
     }
