@@ -203,7 +203,7 @@ int32_t pwmcomm_getFgPeriod(void) {
         /* no pulses for too long, probably stopped */
         return -1;
     }
-    if ((last_period_us > INT32_MAX) || (last_period_us < 0)) {
+    if ((last_period_us > INT32_MAX) || (last_period_us <= 0)) {
         return -1;
     }
     return (int32_t)last_period_us;
