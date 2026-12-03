@@ -95,6 +95,12 @@ uint32_t pwmcomm_getDuty(void);
  */
 int32_t pwmcomm_getFgPeriod(void);
 
+/** get the last duty cycle information from the FG signal
+ *
+ * @returns  last duty cycle of the FG pulse [duty/1024 %] (-1 if unknown).
+ */
+int32_t pwmcomm_getFgDuty(void);
+
 #ifdef __cplusplus
 }
 #endif

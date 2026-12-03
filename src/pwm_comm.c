@@ -24,12 +24,14 @@
  * @details This file contains the implementations of the PWM communication component.
  */
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "sdkconfig.h"
 
 #include "driver/gpio.h"
 #include "driver/ledc.h"
+#include "driver/mcpwm_cap.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -40,24 +42,67 @@ static const char *TAG = "pwmcomm";
 
 static uint32_t resolution = LEDC_TIMER_10_BIT;
 
+static mcpwm_cap_timer_handle_t cap_timer = NULL;
+static mcpwm_cap_channel_handle_t cap_chan_pos = NULL;
+static mcpwm_cap_channel_handle_t cap_chan_neg = NULL;
+static uint32_t cap_timer_res_hz = 0;
+
+static volatile uint32_t prev_pos_edge_ticks = 0;
+static volatile uint32_t prev_period_ticks = 0;
+static volatile uint32_t last_pos_edge_ticks = 0;
+static volatile uint32_t high_ticks_pending = 0;
+static volatile bool has_pos_edge = false;
+static volatile bool has_neg_edge = false;
+static volatile uint32_t last_period_ticks = 0;
+static volatile uint32_t last_high_ticks = 0;
 static volatile int64_t last_pulse_time_us = 0;
-static volatile int64_t last_period_us = 0;
 
 static bool module_enabled = false;
 
-/** filter glitches (~5 kHz max) */
-#define FG_MIN_PULSE_INTERVAL_US 200
+static bool fg_capture_cb(mcpwm_cap_channel_handle_t cap_channel,
+                          const mcpwm_capture_event_data_t *edata,
+                          void *user_data) {
+    (void)cap_channel;
+    (void)user_data;
 
-static void fg_gpio_isr(void *arg) {
-    int64_t now = esp_timer_get_time();
-    int64_t last = last_pulse_time_us;
-
-    // Debounce / glitch filter
-    if ((last != 0) && ((now - last) > FG_MIN_PULSE_INTERVAL_US)) {
-        last_period_us = now - last;
+    if (edata->cap_edge == MCPWM_CAP_EDGE_POS) {
+        if (has_pos_edge) {
+            uint32_t period_ticks = edata->cap_value - last_pos_edge_ticks;
+            if (period_ticks > 0) {
+                if (has_neg_edge && (high_ticks_pending <= period_ticks)) {
+                    last_period_ticks = period_ticks;
+                    last_high_ticks = high_ticks_pending;
+                    last_pulse_time_us = esp_timer_get_time();
+                }
+                prev_pos_edge_ticks = last_pos_edge_ticks;
+                prev_period_ticks = period_ticks;
+            }
+        }
+        last_pos_edge_ticks = edata->cap_value;
+        has_pos_edge = true;
+        has_neg_edge = false;
+    } else {
+        if (has_pos_edge) {
+            int32_t diff = (int32_t)(edata->cap_value - last_pos_edge_ticks);
+            if (diff >= 0) {
+                uint32_t high_ticks = (uint32_t)diff;
+                if (!has_neg_edge && ((last_period_ticks == 0) || (high_ticks < last_period_ticks))) {
+                    high_ticks_pending = high_ticks;
+                    has_neg_edge = true;
+                }
+            } else if (prev_period_ticks > 0) {
+                /* NEG edge latched in hardware just before POS edge, but POS ISR ran first */
+                uint32_t prev_high = edata->cap_value - prev_pos_edge_ticks;
+                if (prev_high <= prev_period_ticks) {
+                    last_period_ticks = prev_period_ticks;
+                    last_high_ticks = prev_high;
+                    last_pulse_time_us = esp_timer_get_time();
+                }
+            }
+        }
     }
 
-    last_pulse_time_us = now;
+    return false;
 }
 
 esp_err_t pwmcomm_init(uint32_t frequency) {
@@ -70,17 +115,22 @@ esp_err_t pwmcomm_init(uint32_t frequency) {
     };
     ESP_ERROR_CHECK(ledc_timer_config(&timer_conf));
 
-    static bool isr_service_installed = false;
-    if (!isr_service_installed) {
-        esp_err_t err = gpio_install_isr_service(0);
-        if (err != ESP_ERR_INVALID_STATE) {
-            ESP_ERROR_CHECK(err);
-        }
-        isr_service_installed = true;
+    if (cap_timer == NULL) {
+        mcpwm_capture_timer_config_t cap_timer_conf = {
+            .clk_src = MCPWM_CAPTURE_CLK_SRC_DEFAULT,
+            .group_id = 0,
+        };
+        ESP_ERROR_CHECK(mcpwm_new_capture_timer(&cap_timer_conf, &cap_timer));
+        ESP_ERROR_CHECK(mcpwm_capture_timer_get_resolution(cap_timer, &cap_timer_res_hz));
     }
 
+    prev_pos_edge_ticks = 0;
+    prev_period_ticks = 0;
+    has_pos_edge = false;
+    has_neg_edge = false;
+    last_period_ticks = 0;
+    last_high_ticks = 0;
     last_pulse_time_us = 0;
-    last_period_us = 0;
     module_enabled = false;
 
     ESP_LOGI(TAG, "Fan driver initialized: PWM on GPIO %d, FG on GPIO %d",
@@ -108,22 +158,59 @@ esp_err_t pwmcomm_enable(void) {
     err = ledc_channel_config(&ch_conf);
 
     if (err == ESP_OK) {
-        gpio_config_t io_conf = {
-            .pin_bit_mask = 1ULL << CONFIG_PWM_COMM_RX,
-                .mode = GPIO_MODE_INPUT,
-                .pull_up_en = true,
-                .pull_down_en = false,
-                .intr_type = GPIO_INTR_POSEDGE,
+        mcpwm_capture_channel_config_t cap_pos_conf = {
+            .gpio_num = CONFIG_PWM_COMM_RX,
+            .prescale = 1,
+            .flags.neg_edge = false,
+            .flags.pos_edge = true,
+            .flags.pull_up = true,
         };
-        err = gpio_config(&io_conf);
+        err = mcpwm_new_capture_channel(cap_timer, &cap_pos_conf, &cap_chan_pos);
     }
 
     if (err == ESP_OK) {
-        err = gpio_isr_handler_add(CONFIG_PWM_COMM_RX, fg_gpio_isr, NULL);
+        mcpwm_capture_channel_config_t cap_neg_conf = {
+            .gpio_num = CONFIG_PWM_COMM_RX,
+            .prescale = 1,
+            .flags.neg_edge = true,
+            .flags.pos_edge = false,
+            .flags.pull_up = true,
+        };
+        err = mcpwm_new_capture_channel(cap_timer, &cap_neg_conf, &cap_chan_neg);
     }
 
+    if (err == ESP_OK) {
+        mcpwm_capture_event_callbacks_t cbs = {
+            .on_cap = fg_capture_cb,
+        };
+        err = mcpwm_capture_channel_register_event_callbacks(cap_chan_pos, &cbs, NULL);
+        if (err == ESP_OK) {
+            err = mcpwm_capture_channel_register_event_callbacks(cap_chan_neg, &cbs, NULL);
+        }
+    }
+
+    if (err == ESP_OK) {
+        err = mcpwm_capture_channel_enable(cap_chan_pos);
+        if (err == ESP_OK) {
+            err = mcpwm_capture_channel_enable(cap_chan_neg);
+        }
+    }
+
+    if (err == ESP_OK) {
+        err = mcpwm_capture_timer_enable(cap_timer);
+    }
+
+    if (err == ESP_OK) {
+        err = mcpwm_capture_timer_start(cap_timer);
+    }
+
+    prev_pos_edge_ticks = 0;
+    prev_period_ticks = 0;
+    has_pos_edge = false;
+    has_neg_edge = false;
+    last_period_ticks = 0;
+    last_high_ticks = 0;
     last_pulse_time_us = 0;
-    last_period_us = 0;
     module_enabled = true;
 
     ESP_LOGI(TAG, "enabled");
@@ -140,8 +227,23 @@ esp_err_t pwmcomm_disable(void) {
     ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 0);
     ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
 
-    /* Detach ISR and deinit FG pin */
-    gpio_isr_handler_remove(CONFIG_PWM_COMM_RX);
+    /* Disable and delete MCPWM capture channels and stop timer */
+    if (cap_chan_pos != NULL) {
+        mcpwm_capture_channel_disable(cap_chan_pos);
+        mcpwm_del_capture_channel(cap_chan_pos);
+        cap_chan_pos = NULL;
+    }
+
+    if (cap_chan_neg != NULL) {
+        mcpwm_capture_channel_disable(cap_chan_neg);
+        mcpwm_del_capture_channel(cap_chan_neg);
+        cap_chan_neg = NULL;
+    }
+
+    if (cap_timer != NULL) {
+        mcpwm_capture_timer_stop(cap_timer);
+        mcpwm_capture_timer_disable(cap_timer);
+    }
 
     gpio_reset_pin(CONFIG_PWM_COMM_RX);
     gpio_reset_pin(CONFIG_PWM_COMM_TX);
@@ -198,13 +300,44 @@ int32_t pwmcomm_getFgPeriod(void) {
         return -1;
     }
 
+    uint32_t period_ticks = last_period_ticks;
+    if ((period_ticks == 0) || (cap_timer_res_hz == 0)) {
+        return -1;
+    }
+
+    int64_t period_us = (((int64_t)period_ticks * 1000000LL) + (cap_timer_res_hz / 2)) / cap_timer_res_hz;
     int64_t now = esp_timer_get_time();
-    if ((now - last_pulse_time_us) > ((int64_t)last_period_us * 5)) {
+    if ((now - last_pulse_time_us) > (period_us * 5)) {
         /* no pulses for too long, probably stopped */
         return -1;
     }
-    if ((last_period_us > INT32_MAX) || (last_period_us <= 0)) {
+    if ((period_us > INT32_MAX) || (period_us <= 0)) {
         return -1;
     }
-    return (int32_t)last_period_us;
+    return (int32_t)period_us;
+}
+
+int32_t pwmcomm_getFgDuty(void) {
+    if (!module_enabled) {
+        return -1;
+    }
+
+    uint32_t period_ticks = last_period_ticks;
+    uint32_t high_ticks = last_high_ticks;
+    if ((period_ticks == 0) || (cap_timer_res_hz == 0) || (high_ticks > period_ticks)) {
+        return -1;
+    }
+
+    int64_t period_us = (((int64_t)period_ticks * 1000000LL) + (cap_timer_res_hz / 2)) / cap_timer_res_hz;
+    int64_t now = esp_timer_get_time();
+    if ((now - last_pulse_time_us) > (period_us * 5)) {
+        /* no pulses for too long after at least 1 pulse was measured, return static pin level as 0% or 100% */
+        return (gpio_get_level(CONFIG_PWM_COMM_RX) != 0) ? (1 << resolution) : 0;
+    }
+
+    uint32_t duty = (uint32_t)((((uint64_t)high_ticks * (1ULL << resolution)) + (period_ticks / 2)) / period_ticks);
+    if (duty > (1U << resolution)) {
+        duty = 1U << resolution;
+    }
+    return (int32_t)duty;
 }
