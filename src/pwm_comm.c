@@ -32,6 +32,7 @@
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "driver/mcpwm_cap.h"
+#include "esp_attr.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -59,9 +60,9 @@ static volatile int64_t last_pulse_time_us = 0;
 
 static bool module_enabled = false;
 
-static bool fg_capture_cb(mcpwm_cap_channel_handle_t cap_channel,
-                          const mcpwm_capture_event_data_t *edata,
-                          void *user_data) {
+static bool IRAM_ATTR fg_capture_cb(mcpwm_cap_channel_handle_t cap_channel,
+                                    const mcpwm_capture_event_data_t *edata,
+                                    void *user_data) {
     (void)cap_channel;
     (void)user_data;
 
